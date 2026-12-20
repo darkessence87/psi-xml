@@ -1,8 +1,11 @@
 #include "psi/xml/XmlParser.h"
 
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <vector>
 
 #include "Chars.h"
 
@@ -10,6 +13,18 @@
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
 
 namespace psi::xml {
+
+namespace detail {
+
+/// Lets the reader fill an element without a search for every attribute.
+struct NodeAccess {
+    static std::vector<XAttribute> &attributes(XNode &node) noexcept
+    {
+        return node.m_attributes;
+    }
+};
+
+} // namespace detail
 
 namespace {
 
@@ -93,7 +108,21 @@ private:
     /// The whole document must be characters that xml may hold, in well-formed UTF-8.
     bool checkCharacters()
     {
+        constexpr uint64_t HIGH = 0x8080808080808080ull;
+        constexpr uint64_t ONES = 0x0101010101010101ull;
         for (const char *p = m_at; p != m_end;) {
+            // eight bytes at once while all of them are 0x20..0x7F
+            while (m_end - p >= 8) {
+                uint64_t word;
+                std::memcpy(&word, p, 8);
+                if (((word | (word - ONES * 0x20)) & HIGH) != 0) {
+                    break;
+                }
+                p += 8;
+            }
+            if (p == m_end) {
+                break;
+            }
             const auto c = static_cast<unsigned char>(*p);
             if (c >= 0x20 && c < 0x80) {
                 ++p;
@@ -485,7 +514,15 @@ private:
     /// @param empty set if the tag ends with "/>"
     bool parseAttributes(XNode &node, bool &empty)
     {
-        std::string value;
+        // gathered here first: the element then takes them with one allocation of the right size
+        std::vector<XAttribute> &found = m_attributes;
+        found.clear();
+        const auto give = [&]() {
+            if (!found.empty()) {
+                NodeAccess::attributes(node).assign(std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
+            }
+            return true;
+        };
         for (;;) {
             const bool spaced = skipSpace();
             if (m_at == m_end) {
@@ -494,12 +531,12 @@ private:
             if (*m_at == '>') {
                 ++m_at;
                 empty = false;
-                return true;
+                return give();
             }
             if (startsWith("/>")) {
                 m_at += 2;
                 empty = true;
-                return true;
+                return give();
             }
             if (!spaced) {
                 return fail(m_at, "whitespace is expected before an attribute");
@@ -518,14 +555,22 @@ private:
             if (m_at == m_end || (*m_at != '"' && *m_at != '\'')) {
                 return fail(m_at, "a quoted value is expected for the attribute " + std::string(name));
             }
-            value.clear();
-            if (!parseAttributeValue(value)) {
+            for (const XAttribute &earlier : found) {
+                if (earlier.name == name) {
+                    // told after the value is read, as before: an error in the value comes first
+                    const char *at = m_at;
+                    std::string unused;
+                    if (!parseAttributeValue(unused)) {
+                        return false;
+                    }
+                    m_at = at;
+                    return fail(start, "the attribute " + std::string(name) + " is given twice");
+                }
+            }
+            found.push_back({XName(name), std::string()});
+            if (!parseAttributeValue(found.back().value)) {
                 return false;
             }
-            if (node.hasAttribute(name)) {
-                return fail(start, "the attribute " + std::string(name) + " is given twice");
-            }
-            node.setAttribute(name, value);
         }
     }
 
@@ -628,6 +673,7 @@ private:
     const char *m_at;
     const char *m_end;
     std::string m_error;
+    std::vector<XAttribute> m_attributes; ///< of the start tag being read
 };
 
 } // namespace

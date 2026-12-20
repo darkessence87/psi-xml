@@ -7,6 +7,10 @@
 
 namespace psi::xml {
 
+namespace detail {
+struct NodeAccess;
+}
+
 /**
  * @brief XNode represents xml element in memory: its name, its attributes and what it holds
  * (text and child elements in their order)
@@ -226,7 +230,7 @@ private:
     std::vector<XAttribute> m_attributes;
     std::vector<XValue> m_content;
 
-    friend class XmlParser;
+    friend struct detail::NodeAccess;
 };
 
 } // namespace psi::xml
